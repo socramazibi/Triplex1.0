@@ -2,7 +2,7 @@ name: Actualizar resultados Triplex
 
 on:
   schedule:
-    - cron: '0 * * * *' # Se ejecuta en el minuto 0 de cada hora, todos los días
+     - cron: '0 8-22 * * *' # Se ejecuta en el minuto 0 de cada hora, todos los días
     
   workflow_dispatch: # Permite lanzarlo manualmente cuando quieras
 
