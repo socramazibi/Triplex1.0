@@ -1,51 +1,140 @@
-const fs = require('fs');
-const path = require('path');
+
+"use strict";
+
+const fs = require("fs");
+const path = require("path");
+
+// =====================================================
+// CONFIGURACIÓN
+// =====================================================
 
 const MONTHS = [
   "enero", "febrero", "marzo", "abril", "mayo", "junio",
   "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"
 ];
 
-const DATA_DIR = path.join(__dirname, 'data');
+const DATA_DIR = path.join(__dirname, "data");
 
-// Obtenemos el año actual en curso (ej: "2026")
-const currentYear = new Date().toLocaleString('en-US', { timeZone: 'Europe/Madrid', year: 'numeric' });
-const HISTORICO_PATH = path.join(DATA_DIR, `historico${currentYear}.json`);
+const currentYear = new Intl.DateTimeFormat("en-US", {
+  timeZone: "Europe/Madrid",
+  year: "numeric"
+}).format(new Date());
+
+const HISTORICO_PATH = path.join(
+  DATA_DIR,
+  `historico${currentYear}.json`
+);
+
+const DAYS_TO_CHECK = 7;
+const MAX_RETRIES = 4;
+const REQUEST_TIMEOUT = 30000;
+
+// =====================================================
+// FECHAS
+// =====================================================
 
 function pad(n) {
   return String(n).padStart(2, "0");
 }
 
 function getSpainDateString(offsetDays = 0) {
-  const now = new Date();
-  const options = { timeZone: 'Europe/Madrid', year: 'numeric', month: '2-digit', day: '2-digit' };
-  const formatter = new Intl.DateTimeFormat('en-CA', options);
-  
-  if (offsetDays !== 0) {
-    const spainTimeStr = formatter.format(now);
-    const [y, m, d] = spainTimeStr.split('-').map(Number);
-    const targetDate = new Date(y, m - 1, d + offsetDays);
-    const year = targetDate.getFullYear();
-    const month = pad(targetDate.getMonth() + 1);
-    const day = pad(targetDate.getDate());
-    return `${year}-${month}-${day}`;
-  }
-  
-  return formatter.format(now);
-}
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Europe/Madrid",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).formatToParts(new Date());
 
-function getTargetDate(offsetDays = 0) {
-  return getSpainDateString(offsetDays);
+  const values = {};
+  for (const part of parts) {
+    values[part.type] = part.value;
+  }
+
+  const date = new Date(Date.UTC(
+    Number(values.year),
+    Number(values.month) - 1,
+    Number(values.day) + offsetDays
+  ));
+
+  return [
+    date.getUTCFullYear(),
+    pad(date.getUTCMonth() + 1),
+    pad(date.getUTCDate())
+  ].join("-");
 }
 
 function slugForDate(value) {
   const [year, month, day] = value.split("-").map(Number);
-  const nombreMes = MONTHS[month - 1];
-  return `${day}-${nombreMes}-${year}`;
+  return `${day}-${MONTHS[month - 1]}-${year}`;
 }
 
+function getAllDatesOfCurrentYear() {
+  const dates = [];
+  const today = getSpainDateString();
+
+  let date = `${currentYear}-01-01`;
+
+  while (date <= today) {
+    dates.push(date);
+
+    const [y, m, d] = date.split("-").map(Number);
+    const next = new Date(Date.UTC(y, m - 1, d + 1));
+
+    date = [
+      next.getUTCFullYear(),
+      pad(next.getUTCMonth() + 1),
+      pad(next.getUTCDate())
+    ].join("-");
+  }
+
+  return dates;
+}
+
+// =====================================================
+// HISTÓRICO
+// =====================================================
+
+function loadHistorico() {
+  if (!fs.existsSync(HISTORICO_PATH)) {
+    return {};
+  }
+
+  try {
+    return JSON.parse(
+      fs.readFileSync(HISTORICO_PATH, "utf8")
+    );
+  } catch (error) {
+    console.error("ERROR leyendo el histórico:", error.message);
+    throw error;
+  }
+}
+
+function saveHistorico(historico) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+
+  const sorted = Object.keys(historico)
+    .sort()
+    .reduce((result, date) => {
+      result[date] = historico[date];
+      return result;
+    }, {});
+
+  const temporaryPath = `${HISTORICO_PATH}.tmp`;
+
+  fs.writeFileSync(
+    temporaryPath,
+    JSON.stringify(sorted, null, 2),
+    "utf8"
+  );
+
+  fs.renameSync(temporaryPath, HISTORICO_PATH);
+}
+
+// =====================================================
+// EXTRACCIÓN DE LOS CINCO SORTEOS
+// =====================================================
+
 function extractResults(text) {
-  const values = [null, null, null, null, null];
   const patterns = [
     /primer\s+sorteo\s+del\s+Triplex\s*:\s*(\d)\s*,\s*(\d)\s*,\s*(\d)/i,
     /segundo\s+sorteo\s+del\s+Triplex\s*:\s*(\d)\s*,\s*(\d)\s*,\s*(\d)/i,
@@ -54,122 +143,221 @@ function extractResults(text) {
     /quinto\s+sorteo\s+del\s+Triplex\s*:\s*(\d)\s*,\s*(\d)\s*,\s*(\d)/i
   ];
 
-  patterns.forEach((regex, index) => {
+  return patterns.map(regex => {
     const match = text.match(regex);
-    if (match) {
-      values[index] = `${match[1]}${match[2]}${match[3]}`;
+
+    if (!match) {
+      return null;
     }
+
+    return `${match[1]}${match[2]}${match[3]}`;
   });
-
-  return values;
 }
 
-function getAllDatesOfCurrentYear() {
-  const dates = [];
-  let currentDate = new Date(Number(currentYear), 0, 1);
-  
-  const todayStr = getSpainDateString(0);
-  const [todayY, todayM, todayD] = todayStr.split('-').map(Number);
-  const todayDate = new Date(todayY, todayM - 1, todayD);
+// =====================================================
+// DESCARGA CON REINTENTOS
+// =====================================================
 
-  while (currentDate <= todayDate) {
-    const y = currentDate.getFullYear();
-    const m = pad(currentDate.getMonth() + 1);
-    const d = pad(currentDate.getDate());
-    dates.push(`${y}-${m}-${d}`);
-    currentDate.setDate(currentDate.getDate() + 1);
-  }
-  return dates;
+function wait(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function loadHistorico() {
-  if (fs.existsSync(HISTORICO_PATH)) {
+async function downloadPage(url) {
+  for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+    const controller = new AbortController();
+    const timeout = setTimeout(
+      () => controller.abort(),
+      REQUEST_TIMEOUT
+    );
+
     try {
-      const data = fs.readFileSync(HISTORICO_PATH, 'utf8');
-      return JSON.parse(data);
-    } catch (e) {
-      return {};
+      const response = await fetch(url, {
+        signal: controller.signal,
+        headers: {
+          "User-Agent": "Mozilla/5.0 (compatible; TriplexBot/1.0)"
+        }
+      });
+
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+
+      return await response.text();
+
+    } catch (error) {
+      console.error(
+        `[INTENTO ${attempt}/${MAX_RETRIES}] ${error.message}`
+      );
+
+      if (attempt === MAX_RETRIES) {
+        throw error;
+      }
+
+      await wait(attempt * 3000);
+
+    } finally {
+      clearTimeout(timeout);
     }
   }
-  return {};
+
+  return null;
 }
 
-function saveHistorico(historico) {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-  }
-
-  const sortedHistorico = Object.keys(historico)
-    .sort()
-    .reduce((acc, key) => {
-      acc[key] = historico[key];
-      return acc;
-    }, {});
-
-  fs.writeFileSync(HISTORICO_PATH, JSON.stringify(sortedHistorico, null, 2), 'utf8');
-}
+// =====================================================
+// COMPROBACIÓN Y ACTUALIZACIÓN DE CADA FECHA
+// =====================================================
 
 async function processDate(dateStr, historico) {
   const slug = slugForDate(dateStr);
-  const officialUrl = `https://www.juegosonce.es/resultados-triplex-${slug}`;
-  const proxyUrl = `https://r.jina.ai/${officialUrl}?_=${Date.now()}`;
+
+  const officialUrl =
+    `https://www.juegosonce.es/resultados-triplex-${slug}`;
+
+  const proxyUrl =
+    `https://r.jina.ai/${officialUrl}?_=${Date.now()}`;
+
+  console.log(`\n[CONSULTANDO] ${dateStr}`);
 
   try {
-    const response = await fetch(proxyUrl);
-    if (!response.ok) return false;
-    
-    const text = await response.text();
-    const textLower = text.toLowerCase();
-    
-    const [year, monthNum, dayNum] = dateStr.split("-").map(Number);
-    const monthName = MONTHS[monthNum - 1];
-    
-    const hasDay = textLower.includes(String(dayNum));
-    const hasMonth = textLower.includes(monthName);
-    
-    const ayerStr = getSpainDateString(-1);
-    const [, , ayerDayNum] = ayerStr.split("-").map(Number);
-    const isToday = (dateStr === getSpainDateString(0));
-    
-    if (!hasDay || !hasMonth || (isToday && textLower.includes(`de ${ayerDayNum} de`) && !textLower.includes(`de ${dayNum} de`))) {
-      console.log(`[ESPERANDO] Los resultados oficiales para ${dateStr} (${slug}) aún no están publicados.`);
+    const text = await downloadPage(proxyUrl);
+
+    if (!text) {
       return false;
     }
 
     const values = extractResults(text);
-    
-    if (values.some(v => v !== null)) {
-      historico[dateStr] = { values, officialUrl };
-      console.log(`[OK] ${dateStr} sincronizado correctamente en ${path.basename(HISTORICO_PATH)}.`);
-      return true;
+
+    const previous = historico[dateStr] || {};
+    const previousValues = Array.isArray(previous.values)
+      ? previous.values
+      : [null, null, null, null, null];
+
+    const mergedValues = Array.from({ length: 5 }, (_, index) => {
+      return values[index] !== null
+        ? values[index]
+        : previousValues[index] ?? null;
+    });
+
+    const foundNewResult = values.some(
+      (value, index) =>
+        value !== null && value !== previousValues[index]
+    );
+
+    const hasAnyResult = mergedValues.some(value => value !== null);
+
+    if (!hasAnyResult) {
+      console.log(`[PENDIENTE] Sin resultados disponibles: ${dateStr}`);
+      return false;
     }
+
+    const previousCount = previousValues.filter(
+      value => value !== null && value !== undefined
+    ).length;
+
+    const currentCount = mergedValues.filter(
+      value => value !== null
+    ).length;
+
+    historico[dateStr] = {
+      ...previous,
+      values: mergedValues,
+      officialUrl
+    };
+
+    if (foundNewResult || !previous.values) {
+      console.log(
+        `[ACTUALIZADO] ${dateStr}: ${currentCount}/5 sorteos`
+      );
+    } else {
+      console.log(
+        `[SIN CAMBIOS] ${dateStr}: ${currentCount}/5 sorteos`
+      );
+    }
+
+    if (currentCount < 5) {
+      console.log(
+        `[INCOMPLETO] Faltan ${5 - currentCount} sorteos. Se volverán a comprobar.`
+      );
+    }
+
+    return foundNewResult || currentCount > previousCount;
+
   } catch (error) {
-    console.error(`Error al procesar ${dateStr}:`, error.message);
+    console.error(`[ERROR] ${dateStr}: ${error.message}`);
+    return false;
   }
-  return false;
 }
 
-async function run() {
-  const historico = loadHistorico();
-  const fileExists = fs.existsSync(HISTORICO_PATH);
+// =====================================================
+// PROCESO PRINCIPAL
+// =====================================================
 
-  let daysToCheck = [];
+async function run() {
+  console.log("======================================");
+  console.log(" ACTUALIZACIÓN HISTÓRICO TRÍPLEX");
+  console.log("======================================");
+
+  const fileExists = fs.existsSync(HISTORICO_PATH);
+  const historico = loadHistorico();
+
+  let daysToCheck;
 
   if (!fileExists) {
-    console.log(`Primera ejecución para el año ${currentYear}: Descargando histórico completo...`);
+    console.log(
+      `[INICIO] Importando histórico completo del año ${currentYear}`
+    );
+
     daysToCheck = getAllDatesOfCurrentYear();
+
   } else {
-    console.log(`Ejecución rutinaria en ${path.basename(HISTORICO_PATH)}: Comprobando los últimos 3 días...`);
-    daysToCheck = [getTargetDate(0), getTargetDate(-1), getTargetDate(-2)];
+    console.log(
+      `[RUTINA] Comprobando los últimos ${DAYS_TO_CHECK} días`
+    );
+
+    daysToCheck = [];
+
+    for (let i = 0; i < DAYS_TO_CHECK; i++) {
+      daysToCheck.push(getSpainDateString(-i));
+    }
   }
 
-  for (const targetDate of daysToCheck) {
-    await processDate(targetDate, historico);
-    if (!fileExists) await new Promise(resolve => setTimeout(resolve, 200));
+  let updated = 0;
+  let errors = 0;
+
+  for (const date of daysToCheck) {
+    const result = await processDate(date, historico);
+
+    if (result) {
+      updated++;
+    }
+
+    await wait(500);
   }
 
   saveHistorico(historico);
-  console.log(`¡Proceso finalizado! ${path.basename(HISTORICO_PATH)} actualizado correctamente.`);
+
+  console.log("\n======================================");
+  console.log(" RESUMEN DE ACTUALIZACIÓN");
+  console.log("======================================");
+  console.log(`Fechas comprobadas: ${daysToCheck.length}`);
+  console.log(`Fechas actualizadas: ${updated}`);
+
+  for (const date of daysToCheck) {
+    const values = historico[date]?.values || [];
+    const count = values.filter(v => v !== null).length;
+
+    if (count < 5) {
+      errors++;
+      console.log(`[PENDIENTE] ${date}: ${count}/5 sorteos`);
+    }
+  }
+
+  console.log(`Fechas incompletas: ${errors}`);
+  console.log("Histórico guardado correctamente.");
+  console.log("======================================");
 }
 
-run();
+run().catch(error => {
+  console.error("ERROR GENERAL:", error);
+  process.exitCode = 1;
+});
